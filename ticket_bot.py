@@ -3484,11 +3484,15 @@ def staff_list_groups(guild):
 
 
 def render_staff_role(role, members, limit=None):
+    # Роль — крупным заголовком, участники — заголовком поменьше под ней.
     if not members:
-        return f"{role.mention} ➤ Vacant."
+        return f"## {role.mention}\n### ➤ Vacant."
 
     shown = members if limit is None else members[:limit]
-    text = f"{role.mention} ➤ " + ", ".join(member.mention for member in shown)
+    text = (
+        f"## {role.mention}\n"
+        "### ➤ " + ", ".join(member.mention for member in shown)
+    )
 
     hidden = len(members) - len(shown)
     if hidden > 0:
@@ -3497,7 +3501,7 @@ def render_staff_role(role, members, limit=None):
 
 
 def make_staff_list(guild):
-    header = "## 🦇 Pulse Staff"
+    header = "# 🦇 Pulse Staff"
     footer = f"-# Обновлено <t:{int(time.time())}:R>"
     groups = staff_list_groups(guild)
 
@@ -3509,17 +3513,23 @@ def make_staff_list(guild):
         if size <= STAFF_LIST_TEXT_LIMIT:
             break
 
-    body = "\n\n".join(blocks) if blocks else "Роли стаффа не найдены на сервере."
+    def divider():
+        return disnake.ui.Separator(
+            divider=True, spacing=disnake.SeparatorSpacing.large
+        )
+
+    items = [disnake.ui.TextDisplay(header), divider()]
+    if blocks:
+        for index, block in enumerate(blocks):
+            if index:
+                items.append(divider())
+            items.append(disnake.ui.TextDisplay(block))
+    else:
+        items.append(disnake.ui.TextDisplay("### Роли стаффа не найдены на сервере."))
+    items.extend((divider(), disnake.ui.TextDisplay(footer)))
 
     return [
-        disnake.ui.Container(
-            disnake.ui.TextDisplay(header),
-            disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.small),
-            disnake.ui.TextDisplay(body),
-            disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.small),
-            disnake.ui.TextDisplay(footer),
-            accent_colour=disnake.Colour(0x000000),
-        )
+        disnake.ui.Container(*items, accent_colour=disnake.Colour(0x000000))
     ]
 
 
