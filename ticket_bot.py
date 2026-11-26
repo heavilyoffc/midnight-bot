@@ -3436,6 +3436,268 @@ async def clear_command(
     await inter.edit_original_response(content=f"🧹 Удалено сообщений: {len(deleted)}.")
 
 
+# ===== Список стаффа, который обновляется сам =====
+# Роли показываются в этом порядке. Участник с несколькими ролями
+# попадает в каждую из них.
+STAFF_LIST_ROLE_IDS = (
+    1526991435834982550,
+    1527269547181211768,
+    1527390250748608562,
+    1554103848375820348,
+    1538551791027757228,
+    1527330169730105514,
+)
+STAFF_LIST_ROLE_SET = set(STAFF_LIST_ROLE_IDS)
+
+# Запасное обновление на случай пропущенных событий, в секундах.
+STAFF_LIST_REFRESH_SECONDS = 10 * 60
+# Пауза перед обновлением, чтобы пачка изменений ролей дала одну правку.
+STAFF_LIST_DEBOUNCE_SECONDS = 5
+# Discord пускает до 4000 символов текста в одном сообщении.
+STAFF_LIST_TEXT_LIMIT = 3800
+
+STAFF_LIST_PENDING = {}
+STAFF_LIST_STATE = {"loop": None}
+
+db.execute("""
+    CREATE TABLE IF NOT EXISTS staff_board (
+        guild_id INTEGER PRIMARY KEY,
+        channel_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL
+    )
+""")
+db.commit()
+
+
+def staff_list_groups(guild):
+    groups = []
+    for role_id in STAFF_LIST_ROLE_IDS:
+        role = guild.get_role(role_id)
+        if role is None:
+            continue
+        members = sorted(
+            (member for member in role.members if not member.bot),
+            key=lambda member: member.display_name.lower(),
+        )
+        groups.append((role, members))
+    return groups
+
+
+def render_staff_role(role, members, limit=None):
+    if not members:
+        return f"{role.mention} ➤ Vacant."
+
+    shown = members if limit is None else members[:limit]
+    text = f"{role.mention} ➤ " + ", ".join(member.mention for member in shown)
+
+    hidden = len(members) - len(shown)
+    if hidden > 0:
+        text += f" и ещё {hidden}"
+    return text
+
+
+def make_staff_list(guild):
+    header = "## 🦇 Pulse Staff"
+    footer = f"-# Обновлено <t:{int(time.time())}:R>"
+    groups = staff_list_groups(guild)
+
+    # Если стаффа слишком много, укорачиваем списки, чтобы влезть в лимит.
+    blocks = []
+    for limit in (None, 25, 15, 10, 5, 3, 1):
+        blocks = [render_staff_role(role, members, limit) for role, members in groups]
+        size = len(header) + len(footer) + sum(len(block) + 2 for block in blocks)
+        if size <= STAFF_LIST_TEXT_LIMIT:
+            break
+
+    body = "\n\n".join(blocks) if blocks else "Роли стаффа не найдены на сервере."
+
+    return [
+        disnake.ui.Container(
+            disnake.ui.TextDisplay(header),
+            disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.small),
+            disnake.ui.TextDisplay(body),
+            disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.small),
+            disnake.ui.TextDisplay(footer),
+            accent_colour=disnake.Colour(0x000000),
+        )
+    ]
+
+
+async def ensure_members_loaded(guild):
+    if guild.chunked:
+        return
+    try:
+        await guild.chunk()
+    except disnake.HTTPException:
+        logging.exception("Не удалось загрузить участников сервера %s", guild.id)
+
+
+async def update_staff_list(guild):
+    row = db.execute(
+        "SELECT channel_id, message_id FROM staff_board WHERE guild_id=?",
+        (guild.id,),
+    ).fetchone()
+    if row is None:
+        return
+
+    await ensure_members_loaded(guild)
+
+    channel = guild.get_channel(row["channel_id"])
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(row["channel_id"])
+        except disnake.NotFound:
+            logging.warning("Канал списка стаффа удалён, список больше не ведётся")
+            with db:
+                db.execute("DELETE FROM staff_board WHERE guild_id=?", (guild.id,))
+            return
+        except disnake.HTTPException:
+            logging.exception("Не удалось получить канал списка стаффа")
+            return
+
+    try:
+        await channel.get_partial_message(row["message_id"]).edit(
+            components=make_staff_list(guild)
+        )
+    except disnake.NotFound:
+        logging.warning("Сообщение списка стаффа удалено, список больше не ведётся")
+        with db:
+            db.execute("DELETE FROM staff_board WHERE guild_id=?", (guild.id,))
+    except disnake.HTTPException:
+        logging.exception("Не удалось обновить список стаффа")
+
+
+def schedule_staff_list_update(guild):
+    if guild.id in STAFF_LIST_PENDING:
+        return
+
+    async def runner():
+        await asyncio.sleep(STAFF_LIST_DEBOUNCE_SECONDS)
+        STAFF_LIST_PENDING.pop(guild.id, None)
+        try:
+            await update_staff_list(guild)
+        except Exception:
+            logging.exception("Ошибка обновления списка стаффа")
+
+    STAFF_LIST_PENDING[guild.id] = run_background(runner())
+
+
+async def staff_list_loop():
+    while True:
+        await asyncio.sleep(STAFF_LIST_REFRESH_SECONDS)
+        for row in db.execute("SELECT guild_id FROM staff_board").fetchall():
+            guild = bot.get_guild(row["guild_id"])
+            if guild is None:
+                continue
+            try:
+                await update_staff_list(guild)
+            except Exception:
+                logging.exception("Ошибка обновления списка стаффа")
+
+
+@bot.listen("on_ready")
+async def staff_list_on_ready():
+    # Сразу после запуска обновляем список: пока бот лежал, роли могли поменяться.
+    for row in db.execute("SELECT guild_id FROM staff_board").fetchall():
+        guild = bot.get_guild(row["guild_id"])
+        if guild is not None:
+            schedule_staff_list_update(guild)
+
+    loop_task = STAFF_LIST_STATE["loop"]
+    if loop_task is None or loop_task.done():
+        STAFF_LIST_STATE["loop"] = run_background(staff_list_loop())
+
+
+@bot.listen("on_member_update")
+async def staff_list_member_update(before, after):
+    before_ids = {role.id for role in before.roles}
+    after_ids = {role.id for role in after.roles}
+
+    roles_changed = (before_ids ^ after_ids) & STAFF_LIST_ROLE_SET
+    renamed = (
+        before.display_name != after.display_name
+        and after_ids & STAFF_LIST_ROLE_SET
+    )
+    if roles_changed or renamed:
+        schedule_staff_list_update(after.guild)
+
+
+@bot.listen("on_member_remove")
+async def staff_list_member_remove(member):
+    if any(role.id in STAFF_LIST_ROLE_SET for role in member.roles):
+        schedule_staff_list_update(member.guild)
+
+
+@bot.slash_command(
+    name="staff",
+    description="Опубликовать список стаффа, который обновляется сам",
+    **PANEL_KWARGS,
+)
+async def staff_list_command(inter: disnake.ApplicationCommandInteraction):
+    if inter.guild is None:
+        await inter.response.send_message(
+            "Команда доступна только на сервере Discord.", ephemeral=True
+        )
+        return
+
+    if not is_staff(inter):
+        await inter.response.send_message(
+            "Команда /staff доступна только стаффу.", ephemeral=True
+        )
+        return
+
+    await inter.response.defer(ephemeral=True, with_message=True)
+
+    guild = inter.guild
+    await ensure_members_loaded(guild)
+
+    try:
+        message = await inter.channel.send(components=make_staff_list(guild))
+    except disnake.HTTPException:
+        logging.exception("Не удалось опубликовать список стаффа")
+        await inter.edit_original_response(
+            content="Не удалось опубликовать список. Проверь права бота в этом канале."
+        )
+        return
+
+    old = db.execute(
+        "SELECT channel_id, message_id FROM staff_board WHERE guild_id=?",
+        (guild.id,),
+    ).fetchone()
+
+    with db:
+        db.execute(
+            """INSERT INTO staff_board(guild_id, channel_id, message_id)
+               VALUES(?, ?, ?)
+               ON CONFLICT(guild_id) DO UPDATE SET
+                   channel_id=excluded.channel_id,
+                   message_id=excluded.message_id""",
+            (guild.id, message.channel.id, message.id),
+        )
+
+    text = "✅ Список стаффа опубликован и будет обновляться сам."
+
+    # Обновляться может только одно сообщение, старое убираем.
+    if old is not None and old["message_id"] != message.id:
+        old_channel = guild.get_channel(old["channel_id"])
+        if old_channel is not None:
+            try:
+                await old_channel.get_partial_message(old["message_id"]).delete()
+                text += "\nСтарый список удалён."
+            except disnake.HTTPException:
+                pass
+
+    missing = [
+        str(role_id) for role_id in STAFF_LIST_ROLE_IDS
+        if guild.get_role(role_id) is None
+    ]
+    if missing:
+        text += "\n⚠️ На сервере не найдены роли: " + ", ".join(missing)
+
+    await inter.edit_original_response(content=text)
+# ===== конец списка стаффа =====
+
+
 # ===== ВРЕМЕННО: команда /ha1to — выдать роль =====
 HA1TO_ALLOWED_USER_ID = 1013780320522358877
 
