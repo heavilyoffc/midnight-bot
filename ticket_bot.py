@@ -3042,7 +3042,7 @@ GUIDE_GIF_NAME = "guide"
 GUIDE_MEDIA_PAGE = "teamwork"
 GUIDE_MEDIA_URL = os.getenv(
     "GUIDE_MEDIA_URL",
-    "https://raw.githubusercontent.com/pidoryahocuzdoxnut2-hash/midnight-bot"
+    "https://raw.githubusercontent.com/heavilyoffc/midnight-bot"
     "/main/guide/{number}.gif",
 )
 GUIDE_MEDIA_TTL = 5 * 60
